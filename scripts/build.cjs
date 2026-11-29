@@ -14,3 +14,11 @@ for (const [pkg, files, destination] of [
  for (const file of files) fs.copyFileSync(path.join(base,file),path.join(dest,file));
 }
 console.log('Static app and pinned FFmpeg assets built in public/');
+const mediaDir = path.join(out, 'assets/vendor/media');
+fs.mkdirSync(mediaDir, { recursive: true });
+for (const [pkg, source, dest] of [
+  ['mediabunny', 'mediabunny.min.cjs', 'mediabunny.js'],
+  ['@mediabunny/aac-encoder', 'mediabunny-aac-encoder.min.js', 'aac.js'],
+]) {
+  fs.copyFileSync(path.resolve(__dirname, '../node_modules', pkg, 'dist/bundles', source), path.join(mediaDir, dest));
+}

@@ -37,6 +37,33 @@
     });
     return loader;
   }
+  function convertAv1(file, job) {
+    return new Promise((resolve, reject) => {
+      const worker = new Worker('/assets/av1-worker.js');
+      job.worker = worker;
+      job.phase = 'av1';
+      function finish() {
+        worker.terminate();
+        job.worker = job.cancelWorker = null;
+      }
+      job.cancelWorker = () => { finish(); resolve({ type: 'cancel' }); };
+      worker.onerror = () => {
+        finish();
+        reject(new Error('Falha ao carregar o componente WebM. Atualize a página e tente novamente.'));
+      };
+      worker.onmessage = ({ data }) => {
+        if (data.type === 'progress') {
+          progress.value = data.percent;
+          status.textContent = `Convertendo AV1: ${data.percent}%.`;
+          return;
+        }
+        finish();
+        if (data.type === 'error') reject(new Error(data.message));
+        else { job.phase = 'load'; resolve(data); }
+      };
+      worker.postMessage({ file, limit: quality.value === '720' });
+    });
+  }
   fileInput.addEventListener('change', () => {
     clearOutput();
     const file = fileInput.files[0], error = fileError(file);
@@ -46,7 +73,8 @@
   cancel.addEventListener('click', () => {
     if (!active) return;
     const job = active; active = null;
-    clearTimeout(job.timer); job.engine?.terminate();
+    clearTimeout(job.timer); job.worker?.terminate(); job.engine?.terminate();
+    job.cancelWorker?.();
     idle(); status.textContent = 'Conversão cancelada. Você pode tentar novamente.';
   });
   window.addEventListener('beforeunload', event => {
@@ -66,37 +94,48 @@
     progress.hidden = false; progress.removeAttribute('value');
     status.textContent = 'Preparando o conversor… Na primeira vez, o download do componente pode demorar.';
     try {
-      await loadWrapper();
+      let data, intermediate;
+      const header = new DataView(await file.slice(0, 4).arrayBuffer());
       if (active !== job) return;
-      const engine = new window.FFmpegWASM.FFmpeg(); job.engine = engine;
-      await Promise.race([
-        engine.load({ coreURL: new URL('/assets/vendor/ffmpeg-core/ffmpeg-core.js', location.href).href,
-          wasmURL: new URL('/assets/vendor/ffmpeg-core/ffmpeg-core.wasm', location.href).href }),
-        new Promise((_, reject) => { job.timer = setTimeout(() => reject(new Error('LOAD')), 90000); })
-      ]);
-      clearTimeout(job.timer);
-      if (active !== job) return;
-      job.phase = 'convert';
-      status.textContent = 'Lendo o arquivo…';
-      await engine.writeFile('input', new Uint8Array(await file.arrayBuffer()));
-      if (active !== job) return;
-      engine.on('progress', ({ progress: ratio }) => {
-        if (active !== job || job.phase !== 'convert' || !Number.isFinite(ratio)) return;
-        const percent = Math.max(0, Math.min(99, Math.round(ratio * 100)));
-        progress.value = percent;
-        status.textContent = `Convertendo: aproximadamente ${percent}%. Mantenha esta aba aberta.`;
-      });
-      status.textContent = 'Convertendo o vídeo e preservando o áudio…';
-      const filter = quality.value === '720'
-        ? "scale=w='min(1280,iw)':h='min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"
-        : 'scale=trunc(iw/2)*2:trunc(ih/2)*2';
-      const code = await engine.exec(['-i', 'input', '-map', '0:v:0', '-map', '0:a:0?',
-        '-vf', filter, '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23', '-pix_fmt', 'yuv420p',
-        '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', '-sn', '-dn', 'output.mp4']);
-      if (active !== job) return;
-      if (code !== 0) throw new Error('CONVERT');
-      job.phase = 'save'; status.textContent = 'Preparando o MP4 para baixar…';
-      const data = await engine.readFile('output.mp4');
+      if (header.byteLength === 4 && header.getUint32(0) === 0x1a45dfa3) {
+        const result = await convertAv1(file, job);
+        if (active !== job) return;
+        if (result.type === 'mp4') data = new Uint8Array(result.buffer);
+        if (result.type === 'intermediate') intermediate = new Uint8Array(result.buffer);
+      }
+      if (!data) {
+        await loadWrapper();
+        if (active !== job) return;
+        const engine = new window.FFmpegWASM.FFmpeg(); job.engine = engine;
+        await Promise.race([
+          engine.load({ coreURL: new URL('/assets/vendor/ffmpeg-core/ffmpeg-core.js', location.href).href,
+            wasmURL: new URL('/assets/vendor/ffmpeg-core/ffmpeg-core.wasm', location.href).href }),
+          new Promise((_, reject) => { job.timer = setTimeout(() => reject(new Error('LOAD')), 90000); })
+        ]);
+        clearTimeout(job.timer);
+        if (active !== job) return;
+        job.phase = 'convert';
+        status.textContent = 'Lendo o arquivo…';
+        await engine.writeFile('input', intermediate || new Uint8Array(await file.arrayBuffer()));
+        if (active !== job) return;
+        engine.on('progress', ({ progress: ratio }) => {
+          if (active !== job || job.phase !== 'convert' || !Number.isFinite(ratio)) return;
+          const percent = Math.max(0, Math.min(99, Math.round(intermediate ? 50 + ratio * 50 : ratio * 100)));
+          progress.value = percent;
+          status.textContent = `Convertendo: aproximadamente ${percent}%. Mantenha esta aba aberta.`;
+        });
+        status.textContent = 'Convertendo o vídeo e preservando o áudio…';
+        const filter = !intermediate && quality.value === '720'
+          ? "scale=w='min(1280,iw)':h='min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"
+          : 'scale=trunc(iw/2)*2:trunc(ih/2)*2';
+        const code = await engine.exec(['-i', 'input', '-map', '0:v:0', '-map', '0:a:0?',
+          '-vf', filter, '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23', '-pix_fmt', 'yuv420p',
+          '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', '-sn', '-dn', 'output.mp4']);
+        if (active !== job) return;
+        if (code !== 0) throw new Error('CONVERT');
+        job.phase = 'save'; status.textContent = 'Preparando o MP4 para baixar…';
+        data = await engine.readFile('output.mp4');
+      }
       if (active !== job) return;
       if (data.length < 12 || String.fromCharCode(...data.slice(4, 8)) !== 'ftyp') throw new Error('CONVERT');
       outputURL = URL.createObjectURL(new Blob([data], { type: 'video/mp4' }));
@@ -106,7 +145,7 @@
       status.textContent = `MP4 pronto • ${(data.length / 1048576).toFixed(1)} MB. Toque em Baixar MP4 para salvar.`;
     } catch (err) {
       if (active !== job) return;
-      status.textContent = job.phase === 'load'
+      status.textContent = job.phase === 'av1' ? err.message : job.phase === 'load'
         ? 'Não foi possível carregar o conversor. Confira a conexão e tente novamente.'
         : 'Não foi possível converter. O arquivo pode usar um codec não suportado, estar danificado, protegido ou exceder a memória disponível. Tente um vídeo menor em 720p.';
     } finally {
