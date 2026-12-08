@@ -1,0 +1,63 @@
+name: Safe old APK artifact cleanup
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/cleanup-old-apk-artifacts.yml'
+  schedule:
+    - cron: '23 4 * * 0'
+permissions:
+  actions: write
+  contents: read
+concurrency:
+  group: safe-apk-artifact-cleanup
+  cancel-in-progress: false
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Remove obsolete APK build artifacts only
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, json, subprocess, re
+          repo=os.environ['GITHUB_REPOSITORY']
+          def api(path, paginate=False):
+              args=['gh','api',path]
+              if paginate: args += ['--paginate','--slurp']
+              return json.loads(subprocess.check_output(args,text=True))
+          pages=api(f'repos/{repo}/actions/artifacts?per_page=100',True)
+          artifacts=[a for p in pages for a in p['artifacts']]
+          protected=set()
+          workflows=api(f'repos/{repo}/actions/workflows?per_page=100',True)
+          for page in workflows:
+              for w in page['workflows']:
+                  runs=api(f'repos/{repo}/actions/workflows/{w["id"]}/runs?status=success&per_page=3')['workflow_runs']
+                  protected.update(r['id'] for r in runs)
+          checked={}
+          deleted=0
+          freed=0
+          for a in artifacts:
+              name=a['name']
+              if a.get('expired') or not re.search(r'apk|pulso-clean-.*-release',name,re.I) or re.search(r'backup|keystore|signing|secret|archive|stable|production',name,re.I): continue
+              rid=(a.get('workflow_run') or {}).get('id')
+              if not rid or rid in protected: continue
+              if rid not in checked: checked[rid]=api(f'repos/{repo}/actions/runs/{rid}')
+              run=checked[rid]
+              if run.get('conclusion')!='success': continue
+              wid=run.get('workflow_id')
+              branch=run.get('head_branch')
+              if not wid or not branch: continue
+              from urllib.parse import urlencode
+              q=urlencode({'status':'success','branch':branch,'per_page':3})
+              branch_runs=api(f'repos/{repo}/actions/workflows/{wid}/runs?{q}')['workflow_runs']
+              if len(branch_runs)<3 or rid in {r['id'] for r in branch_runs}: continue
+              subprocess.run(['gh','api','--method','DELETE',f'repos/{repo}/actions/artifacts/{a["id"]}'],check=True)
+              deleted+=1
+              freed+=a['size_in_bytes']
+              print(f'Deleted old APK artifact {a["id"]}: {name}')
+          print(f'Deleted {deleted} artifacts; recorded size {freed} bytes')
+          PY
